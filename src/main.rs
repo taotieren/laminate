@@ -1,3 +1,5 @@
+mod mcp;
+
 use clap::{Parser, Subcommand};
 use laminate_core::{
     backend::EdaBackend,
@@ -24,7 +26,7 @@ enum Commands {
     Agent,
 }
 
-fn envelope(command: Command) -> CommandEnvelope {
+pub fn envelope(command: Command) -> CommandEnvelope {
     let params = match &command {
         Command::ProjectInfo { path }
         | Command::NetlistExport { path }
@@ -73,7 +75,7 @@ fn main() {
         Commands::NetlistDiff { schematic, pcb } => {
             dispatch(Command::NetlistDiff { schematic, pcb })
         }
-        Commands::Mcp => println!("mcp mode is not implemented yet"),
+        Commands::Mcp => mcp::run(),
         Commands::Agent => println!("agent mode is not implemented yet"),
     }
 }
