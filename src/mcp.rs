@@ -6,9 +6,13 @@ use std::{
 use laminate_core::{
     backend::EdaBackend,
     command::{Command, CommandResult},
+    domain::Capabilities,
     error::EdaError,
+    netlist::validate_netlist,
 };
-use laminate_easyeda::file::EasyedaFileBackend;
+use laminate_easyeda::{
+    bridge::EasyedaBridgeBackend, cli::EasyedaCliBackend, file::EasyedaFileBackend,
+};
 use serde_json::{json, Value};
 
 const SUPPORTED_VERSIONS: &[&str] = &[
@@ -115,6 +119,13 @@ fn tool(name: &str, description: &str, required: &[&str]) -> Value {
 
 fn tools() -> Vec<Value> {
     vec![
+        tool("capabilities", "List Laminate features and write support", &[]),
+        tool("doctor", "Check schema version and available backends", &[]),
+        tool(
+            "netlist_validate",
+            "Validate netlist invariants for a schematic or PCB project",
+            &["path"],
+        ),
         tool("health", "Check Laminate backend health", &[]),
         tool("project_info", "Inspect an EasyEDA project path", &["path"]),
         tool(
@@ -145,6 +156,59 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
 
 fn success(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn tool_data(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "capabilities" => serde_json::to_value(Capabilities {
+            features: vec![
+                "schematic_netlist".into(),
+                "pcb_netlist".into(),
+                "netlist_diff".into(),
+                "netlist_validate".into(),
+                "mcp_stdio".into(),
+                "mcp_http".into(),
+            ],
+            supports_write: false,
+        })
+        .map_err(|err| err.to_string()),
+        "doctor" => Ok(json!({
+            "schema_version": laminate_core::SCHEMA_VERSION,
+            "status": "ok",
+            "backends": [
+                EasyedaFileBackend.id(),
+                EasyedaCliBackend.id(),
+                EasyedaBridgeBackend.id(),
+            ],
+        })),
+        "netlist_validate" => {
+            let path = string_arg(args, "path")?;
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("schematic");
+            let netlist = match kind {
+                "schematic" => laminate_easyeda::parser::parse_eprj3_netlist(&path)
+                    .map_err(|err| err.to_string())?,
+                "pcb" => laminate_easyeda::parser::parse_epcb2_netlist(&path)
+                    .map_err(|err| err.to_string())?,
+                other => return Err(format!("unknown netlist kind: {other}")),
+            };
+            let validation = validate_netlist(&netlist);
+            Ok(json!({
+                "valid": validation.is_ok(),
+                "error": validation.err().map(|err| err.to_string()),
+                "components": netlist.components.len(),
+                "nets": netlist.nets.len(),
+                "warnings": netlist.warnings,
+            }))
+        }
+        _ => {
+            let command = command_for(name, args)?;
+            let result = execute(command).map_err(|err| err.to_string())?;
+            Ok(result.data)
+        }
+    }
 }
 
 fn unsupported_version(id: Value, requested: &str) -> Value {
@@ -238,25 +302,21 @@ pub fn handle_message(request: &Value) -> Option<Value> {
             let params = request.get("params").unwrap_or(&Value::Null);
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let arguments = params.get("arguments").unwrap_or(&Value::Null);
-            let command = match command_for(name, arguments) {
-                Ok(command) => command,
-                Err(message) => return Some(error(id, -32602, message)),
-            };
-            match execute(command) {
-                Ok(result) => Some(success(
+            match tool_data(name, arguments) {
+                Ok(data) => Some(success(
                     id,
                     json!({
                         "content": [{
                             "type": "text",
-                            "text": serde_json::to_string_pretty(&result.data).unwrap()
+                            "text": serde_json::to_string_pretty(&data).unwrap()
                         }],
                         "isError": false
                     }),
                 )),
-                Err(err) => Some(success(
+                Err(message) => Some(success(
                     id,
                     json!({
-                        "content": [{ "type": "text", "text": err.to_string() }],
+                        "content": [{ "type": "text", "text": message }],
                         "isError": true
                     }),
                 )),
@@ -506,6 +566,9 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "capabilities",
+                "doctor",
+                "netlist_validate",
                 "health",
                 "project_info",
                 "netlist_export",
@@ -534,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_tool_returns_invalid_params() {
+    fn unknown_tool_returns_tool_error() {
         let response = handle_message(&json!({
             "jsonrpc": "2.0",
             "id": 4,
@@ -542,7 +605,9 @@ mod tests {
             "params": { "name": "unknown", "arguments": {} }
         }))
         .unwrap();
-        assert_eq!(response["error"]["code"], -32602);
+        assert_eq!(response["result"]["isError"], true);
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("unknown tool"), "{text}");
     }
 
     #[test]
@@ -556,7 +621,7 @@ mod tests {
             }
         }))
         .unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 8);
     }
 
     #[test]
@@ -568,7 +633,7 @@ mod tests {
             "_meta": { "protocolVersion": "2026-07-28" }
         }))
         .unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 8);
     }
 
     #[test]
@@ -641,5 +706,55 @@ mod tests {
         assert_eq!(responses.len(), 2);
         assert_eq!(responses[0]["id"], 1);
         assert_eq!(responses[1]["id"], 2);
+    }
+
+    #[test]
+    fn capabilities_tool_lists_features() {
+        let response = handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "capabilities", "arguments": {} }
+        }))
+        .unwrap();
+        assert_eq!(response["result"]["isError"], false);
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let data: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(data["supports_write"], false);
+        assert!(data["features"].as_array().unwrap().len() >= 4);
+    }
+
+    #[test]
+    fn doctor_tool_reports_backends() {
+        let response = handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "doctor", "arguments": {} }
+        }))
+        .unwrap();
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let data: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(data["backends"].as_array().unwrap().len(), 3);
+        assert_eq!(data["schema_version"], laminate_core::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn netlist_validate_tool_reports_valid_project() {
+        let response = handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "netlist_validate",
+                "arguments": { "path": fixture("wired/wired.eprj3") }
+            }
+        }))
+        .unwrap();
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let data: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(data["valid"], true);
+        assert_eq!(data["components"], 3);
+        assert_eq!(data["nets"], 2);
     }
 }
