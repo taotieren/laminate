@@ -1,4 +1,7 @@
-use std::io::{self, BufRead, Write};
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+};
 
 use laminate_core::{
     backend::EdaBackend,
@@ -337,6 +340,104 @@ pub fn run() {
             }
         }
     }
+}
+
+const MAX_HTTP_BODY: usize = 1024 * 1024;
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.bytes().zip(right.bytes()) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+fn write_http(stream: &mut TcpStream, status: &str, body: &str) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    stream.flush()
+}
+
+fn handle_http_connection(stream: &mut TcpStream, token: Option<&str>) -> io::Result<()> {
+    let mut reader = BufReader::new(&mut *stream);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line)?;
+    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+    if parts.len() < 2 || parts[0] != "POST" || parts[1] != "/mcp" {
+        drop(reader);
+        return write_http(stream, "404 Not Found", "{\"error\":\"not found\"}");
+    }
+
+    let mut content_length = 0usize;
+    let mut authorized = token.is_none();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("content-length:") {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
+        if let Some(expected) = token {
+            if lower.starts_with("authorization:") {
+                let raw = line.split_once(':').map(|(_, value)| value.trim()).unwrap_or("");
+                let provided = raw
+                    .strip_prefix("Bearer ")
+                    .or_else(|| raw.strip_prefix("bearer "))
+                    .unwrap_or("");
+                authorized = constant_time_eq(provided, expected);
+            }
+        }
+    }
+
+    if !authorized {
+        drop(reader);
+        return write_http(stream, "401 Unauthorized", "{\"error\":\"unauthorized\"}");
+    }
+    if content_length == 0 || content_length > MAX_HTTP_BODY {
+        drop(reader);
+        return write_http(stream, "400 Bad Request", "{\"error\":\"invalid body\"}");
+    }
+
+    let mut body = vec![0u8; content_length];
+    reader.read_exact(&mut body)?;
+    drop(reader);
+
+    let response = match serde_json::from_slice::<Value>(&body) {
+        Ok(message) if message.is_array() => handle_batch(message.as_array().unwrap()),
+        Ok(message) => handle_message(&message),
+        Err(_) => Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32700, "message": "Parse error" }
+        })),
+    };
+    let encoded = serde_json::to_string(&response.unwrap_or(Value::Null))
+        .unwrap_or_else(|_| "null".to_string());
+    write_http(stream, "200 OK", &encoded)
+}
+
+/// Serves the same JSON-RPC tools over a single local HTTP endpoint (`POST /mcp`).
+/// The listener is bound to loopback only; an optional bearer token gates access.
+pub fn run_http(port: u16, token: Option<String>) -> io::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    eprintln!("laminate mcp http listening on 127.0.0.1:{port}");
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else {
+            continue;
+        };
+        if let Err(err) = handle_http_connection(&mut stream, token.as_deref()) {
+            eprintln!("laminate http: {err}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

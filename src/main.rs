@@ -23,6 +23,7 @@ enum Commands {
     PcbNetlistExport { path: String },
     NetlistDiff { schematic: String, pcb: String },
     Mcp,
+    McpHttp { port: u16, token: Option<String> },
     Agent,
 }
 
@@ -76,6 +77,12 @@ fn main() {
             dispatch(Command::NetlistDiff { schematic, pcb })
         }
         Commands::Mcp => mcp::run(),
+        Commands::McpHttp { port, token } => {
+            if let Err(err) = mcp::run_http(port, token) {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        }
         Commands::Agent => println!("agent mode is not implemented yet"),
     }
 }
