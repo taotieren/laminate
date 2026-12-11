@@ -8,7 +8,30 @@ use laminate_core::{
 use laminate_easyeda::file::EasyedaFileBackend;
 use serde_json::{json, Value};
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_VERSIONS: &[&str] = &[
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+    "2026-07-28",
+];
+const DEFAULT_LEGACY_VERSION: &str = "2025-11-25";
+const DEFAULT_MODERN_VERSION: &str = "2026-07-28";
+
+fn is_supported_version(version: &str) -> bool {
+    SUPPORTED_VERSIONS.contains(&version)
+}
+
+fn negotiated_version(requested: Option<&str>) -> &'static str {
+    match requested {
+        Some(version) if is_supported_version(version) => SUPPORTED_VERSIONS
+            .iter()
+            .find(|candidate| **candidate == version)
+            .copied()
+            .unwrap_or(DEFAULT_LEGACY_VERSION),
+        _ => DEFAULT_LEGACY_VERSION,
+    }
+}
 
 fn execute(command: Command) -> Result<CommandResult, EdaError> {
     EasyedaFileBackend.execute(&crate::envelope(command))
@@ -94,11 +117,37 @@ fn success(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
+fn unsupported_version(id: Value, requested: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32022,
+            "message": "Unsupported protocol version",
+            "data": {
+                "supported": SUPPORTED_VERSIONS,
+                "requested": requested
+            }
+        }
+    })
+}
+
+fn server_info() -> Value {
+    json!({
+        "name": "laminate",
+        "version": laminate_core::SCHEMA_VERSION,
+    })
+}
+
 /// Handles one JSON-RPC message. Notifications return `None` because MCP
 /// notifications must not produce a response on stdout.
 pub fn handle_message(request: &Value) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+    let meta_version = request
+        .get("_meta")
+        .and_then(|meta| meta.get("protocolVersion"))
+        .and_then(Value::as_str);
 
     if method.starts_with("notifications/") {
         return None;
@@ -107,18 +156,43 @@ pub fn handle_message(request: &Value) -> Option<Value> {
         return None;
     };
 
+    if let Some(version) = meta_version {
+        if !is_supported_version(version) {
+            return Some(unsupported_version(id, version));
+        }
+        if method == "initialize" {
+            return Some(error(
+                id,
+                -32601,
+                "initialize is not available in modern protocol",
+            ));
+        }
+    }
+
     match method {
-        "initialize" => Some(success(
+        "server/discover" => Some(success(
             id,
             json!({
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": DEFAULT_MODERN_VERSION,
+                "supportedVersions": SUPPORTED_VERSIONS,
                 "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "laminate",
-                    "version": laminate_core::SCHEMA_VERSION,
-                }
+                "serverInfo": server_info(),
             }),
         )),
+        "initialize" => {
+            let requested = request
+                .get("params")
+                .and_then(|params| params.get("protocolVersion"))
+                .and_then(Value::as_str);
+            Some(success(
+                id,
+                json!({
+                    "protocolVersion": negotiated_version(requested),
+                    "capabilities": { "tools": {} },
+                    "serverInfo": server_info(),
+                }),
+            ))
+        }
         "ping" => Some(success(id, json!({}))),
         "tools/list" => Some(success(id, json!({ "tools": tools() }))),
         "tools/call" => {
@@ -153,25 +227,76 @@ pub fn handle_message(request: &Value) -> Option<Value> {
     }
 }
 
+/// Handles a JSON-RPC batch. Notifications are dropped from the response array.
+pub fn handle_batch(messages: &[Value]) -> Option<Value> {
+    let responses: Vec<Value> = messages.iter().filter_map(handle_message).collect();
+    if responses.is_empty() {
+        None
+    } else {
+        Some(Value::Array(responses))
+    }
+}
+
+fn read_frame(reader: &mut impl BufRead, first_line: &str) -> Option<(String, bool)> {
+    if first_line.to_ascii_lowercase().starts_with("content-length:") {
+        let length: usize = first_line
+            .split_once(':')
+            .and_then(|(_, value)| value.trim().parse().ok())?;
+        let mut header = String::new();
+        loop {
+            header.clear();
+            if reader.read_line(&mut header).ok()? == 0 {
+                return None;
+            }
+            if header.trim().is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).ok()?;
+        return Some((String::from_utf8_lossy(&body).to_string(), true));
+    }
+    Some((first_line.trim().to_string(), false))
+}
+
+fn write_response(output: &mut impl Write, response: &Value, framed: bool) -> io::Result<()> {
+    let encoded = serde_json::to_string(response).expect("JSON-RPC response is serializable");
+    if framed {
+        write!(output, "Content-Length: {}\r\n\r\n{}", encoded.len(), encoded)?;
+    } else {
+        writeln!(output, "{encoded}")?;
+    }
+    output.flush()
+}
+
 pub fn run() {
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let stdout = io::stdout();
     let mut output = stdout.lock();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else {
+
+    loop {
+        let mut first_line = String::new();
+        match reader.read_line(&mut first_line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let Some((frame, is_framed)) = read_frame(&mut reader, &first_line) else {
             break;
         };
-        if line.trim().is_empty() {
+        if frame.is_empty() {
             continue;
         }
-        let Ok(request) = serde_json::from_str::<Value>(&line) else {
+        let Ok(message) = serde_json::from_str::<Value>(&frame) else {
             continue;
         };
-        if let Some(response) = handle_message(&request) {
-            let Ok(encoded) = serde_json::to_string(&response) else {
-                continue;
-            };
-            if writeln!(output, "{encoded}").is_err() || output.flush().is_err() {
+        let response = if message.is_array() {
+            handle_batch(message.as_array().unwrap())
+        } else {
+            handle_message(&message)
+        };
+        if let Some(response) = response {
+            if write_response(&mut output, &response, is_framed).is_err() {
                 break;
             }
         }
@@ -193,17 +318,29 @@ mod tests {
     }
 
     #[test]
-    fn initialize_returns_protocol_capabilities() {
+    fn initialize_echoes_supported_legacy_version() {
         let response = handle_message(&json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": { "protocolVersion": PROTOCOL_VERSION }
+            "params": { "protocolVersion": "2025-06-18" }
         }))
         .unwrap();
-        assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(response["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(response["result"]["serverInfo"]["name"], "laminate");
         assert!(response["result"]["capabilities"]["tools"].is_object());
+    }
+
+    #[test]
+    fn initialize_falls_back_for_unknown_version() {
+        let response = handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "1900-01-01" }
+        }))
+        .unwrap();
+        assert_eq!(response["result"]["protocolVersion"], DEFAULT_LEGACY_VERSION);
     }
 
     #[test]
@@ -269,5 +406,76 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(response["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn modern_request_accepts_protocol_version_in_meta() {
+        let response = handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/list",
+            "_meta": { "protocolVersion": "2026-07-28" }
+        }))
+        .unwrap();
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn modern_request_rejects_unsupported_version() {
+        let response = handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/list",
+            "_meta": { "protocolVersion": "1900-01-01" }
+        }))
+        .unwrap();
+        assert_eq!(response["error"]["code"], -32022);
+        assert_eq!(response["error"]["data"]["requested"], "1900-01-01");
+        assert_eq!(
+            response["error"]["data"]["supported"].as_array().unwrap().len(),
+            5
+        );
+    }
+
+    #[test]
+    fn modern_request_rejects_initialize_handshake() {
+        let response = handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "initialize",
+            "_meta": { "protocolVersion": "2026-07-28" },
+            "params": { "protocolVersion": "2026-07-28" }
+        }))
+        .unwrap();
+        assert_eq!(response["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn server_discover_lists_all_versions() {
+        let response = handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "server/discover"
+        }))
+        .unwrap();
+        assert_eq!(response["result"]["protocolVersion"], DEFAULT_MODERN_VERSION);
+        assert_eq!(
+            response["result"]["supportedVersions"].as_array().unwrap().len(),
+            5
+        );
+    }
+
+    #[test]
+    fn batch_drops_notifications() {
+        let response = handle_batch(&[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        ])
+        .unwrap();
+        let responses = response.as_array().unwrap();
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["id"], 1);
+        assert_eq!(responses[1]["id"], 2);
     }
 }
