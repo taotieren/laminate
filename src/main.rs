@@ -65,7 +65,7 @@ fn main() {
             for backend in [
                 EasyedaFileBackend.id(),
                 EasyedaCliBackend.id(),
-                EasyedaBridgeBackend.id(),
+                EasyedaBridgeBackend::new().id(),
             ] {
                 println!("backend {backend}: ok");
             }

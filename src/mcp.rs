@@ -235,7 +235,7 @@ fn tool_data(name: &str, args: &Value) -> Result<Value, String> {
             "backends": [
                 EasyedaFileBackend.id(),
                 EasyedaCliBackend.id(),
-                EasyedaBridgeBackend.id(),
+                EasyedaBridgeBackend::new().id(),
             ],
         })),
         "netlist_validate" => {
