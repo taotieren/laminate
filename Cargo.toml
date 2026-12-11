@@ -9,3 +9,4 @@ description = "Rust EDA agent runtime"
 clap = { version = "4", features = ["derive"] }
 laminate-core = { path = "../laminate-core" }
 laminate-easyeda = { path = "../laminate-easyeda" }
+serde_json = "1"

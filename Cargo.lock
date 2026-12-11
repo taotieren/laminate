@@ -123,6 +123,7 @@ dependencies = [
  "clap",
  "laminate-core",
  "laminate-easyeda",
+ "serde_json",
 ]
 
 [[package]]
@@ -139,6 +140,7 @@ name = "laminate-easyeda"
 version = "0.1.0"
 dependencies = [
  "laminate-core",
+ "serde_json",
 ]
 
 [[package]]
