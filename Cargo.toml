@@ -10,5 +10,6 @@ clap = { version = "4", features = ["derive"] }
 laminate-core = { path = "../laminate-core" }
 laminate-easyeda = { path = "../laminate-easyeda" }
 laminate-thermal = { path = "../laminate-thermal" }
+laminate-verification = { path = "../laminate-verification" }
 laminate-3d = { path = "../laminate-3d" }
 serde_json = "1"

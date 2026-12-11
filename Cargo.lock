@@ -121,9 +121,19 @@ name = "laminate"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "laminate-3d",
  "laminate-core",
  "laminate-easyeda",
+ "laminate-thermal",
+ "laminate-verification",
  "serde_json",
+]
+
+[[package]]
+name = "laminate-3d"
+version = "0.1.0"
+dependencies = [
+ "laminate-core",
 ]
 
 [[package]]
@@ -141,6 +151,21 @@ version = "0.1.0"
 dependencies = [
  "laminate-core",
  "serde_json",
+]
+
+[[package]]
+name = "laminate-thermal"
+version = "0.1.0"
+dependencies = [
+ "laminate-core",
+ "serde",
+]
+
+[[package]]
+name = "laminate-verification"
+version = "0.1.0"
+dependencies = [
+ "laminate-core",
 ]
 
 [[package]]

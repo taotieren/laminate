@@ -11,12 +11,14 @@ use laminate_core::{
     domain::Capabilities,
     error::EdaError,
     netlist::validate_netlist,
+    verification::{verify, ThermalContext, VerificationContext},
 };
 use laminate_3d::SimpleCadExporter;
 use laminate_easyeda::{
     bridge::EasyedaBridgeBackend, cli::EasyedaCliBackend, file::EasyedaFileBackend,
 };
 use laminate_thermal::SimpleThermalSolver;
+use laminate_verification::default_rules;
 use serde_json::{json, Value};
 
 const SUPPORTED_VERSIONS: &[&str] = &[
@@ -145,6 +147,11 @@ fn tools() -> Vec<Value> {
             "Export an ASCII STL from the placed project geometry",
             &["path"],
         ),
+        tool(
+            "verify_thermal",
+            "Run thermal verification rules and return a report",
+            &["path"],
+        ),
         tool("health", "Check Laminate backend health", &[]),
         tool("project_info", "Inspect an EasyEDA project path", &["path"]),
         tool(
@@ -215,6 +222,7 @@ fn tool_data(name: &str, args: &Value) -> Result<Value, String> {
                 "thermal_input".into(),
                 "thermal_profile".into(),
                 "cad_export".into(),
+                "verification".into(),
                 "mcp_stdio".into(),
                 "mcp_http".into(),
             ],
@@ -272,6 +280,20 @@ fn tool_data(name: &str, args: &Value) -> Result<Value, String> {
                 "bytes": artifact.bytes.len(),
                 "content": String::from_utf8_lossy(&artifact.bytes),
             }))
+        }
+        "verify_thermal" => {
+            let input = thermal_input_from_args(args)?;
+            let profile = SimpleThermalSolver::default()
+                .solve(&input)
+                .map_err(|err| err.to_string())?;
+            let context = VerificationContext {
+                thermal: Some(ThermalContext { input, profile }),
+            };
+            let rules = default_rules();
+            let refs: Vec<&dyn laminate_core::verification::VerificationRule> =
+                rules.iter().map(|rule| rule.as_ref()).collect();
+            let report = verify(&context, &refs);
+            serde_json::to_value(report).map_err(|err| err.to_string())
         }
         _ => {
             let command = command_for(name, args)?;
@@ -642,6 +664,7 @@ mod tests {
                 "thermal_input",
                 "thermal_profile",
                 "cad_export",
+                "verify_thermal",
                 "health",
                 "project_info",
                 "netlist_export",
@@ -694,7 +717,7 @@ mod tests {
             }
         }))
         .unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 12);
     }
 
     #[test]
@@ -706,7 +729,7 @@ mod tests {
             "_meta": { "protocolVersion": "2026-07-28" }
         }))
         .unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 12);
     }
 
     #[test]
@@ -885,5 +908,31 @@ mod tests {
         let cad_data: Value = serde_json::from_str(cad_text).unwrap();
         assert_eq!(cad_data["format"], "stl");
         assert!(cad_data["content"].as_str().unwrap().contains("solid laminate"));
+    }
+
+    #[test]
+    fn verify_thermal_tool_returns_report() {
+        let response = handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_thermal",
+                "arguments": {
+                    "path": fixture("wired/wired.eprj3"),
+                    "default_power_w": 0.0,
+                    "ambient_c": 25.0
+                }
+            }
+        }))
+        .unwrap();
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let report: Value = serde_json::from_str(text).unwrap();
+        assert!(report["source"]
+            .as_str()
+            .unwrap()
+            .ends_with("wired/wired.eprj3"));
+        assert!(report["passed"].as_bool().unwrap());
+        assert!(report["violations"].as_array().unwrap().is_empty());
     }
 }
