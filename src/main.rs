@@ -18,13 +18,16 @@ enum Commands {
     Doctor,
     ProjectInfo { path: String },
     NetlistExport { path: String },
+    PcbNetlistExport { path: String },
     Mcp,
     Agent,
 }
 
 fn envelope(command: Command) -> CommandEnvelope {
     let path = match &command {
-        Command::ProjectInfo { path } | Command::NetlistExport { path } => path.clone(),
+        Command::ProjectInfo { path }
+        | Command::NetlistExport { path }
+        | Command::PcbNetlistExport { path } => path.clone(),
         Command::Health => String::new(),
     };
     CommandEnvelope {
@@ -62,6 +65,7 @@ fn main() {
         }
         Commands::ProjectInfo { path } => dispatch(Command::ProjectInfo { path }),
         Commands::NetlistExport { path } => dispatch(Command::NetlistExport { path }),
+        Commands::PcbNetlistExport { path } => dispatch(Command::PcbNetlistExport { path }),
         Commands::Mcp => println!("mcp mode is not implemented yet"),
         Commands::Agent => println!("agent mode is not implemented yet"),
     }
