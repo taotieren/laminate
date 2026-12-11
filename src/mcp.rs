@@ -5,16 +5,18 @@ use std::{
 };
 
 use laminate_core::{
-    analysis::{project_thermal_input, PowerModel},
+    analysis::{project_thermal_input, CadExporter, PowerModel, ThermalInput, ThermalSolver},
     backend::EdaBackend,
     command::{Command, CommandResult},
     domain::Capabilities,
     error::EdaError,
     netlist::validate_netlist,
 };
+use laminate_3d::SimpleCadExporter;
 use laminate_easyeda::{
     bridge::EasyedaBridgeBackend, cli::EasyedaCliBackend, file::EasyedaFileBackend,
 };
+use laminate_thermal::SimpleThermalSolver;
 use serde_json::{json, Value};
 
 const SUPPORTED_VERSIONS: &[&str] = &[
@@ -133,6 +135,16 @@ fn tools() -> Vec<Value> {
             "Project a netlist into thermal analysis input with placed components",
             &["path"],
         ),
+        tool(
+            "thermal_profile",
+            "Solve a steady-state thermal profile for a placed project",
+            &["path"],
+        ),
+        tool(
+            "cad_export",
+            "Export an ASCII STL from the placed project geometry",
+            &["path"],
+        ),
         tool("health", "Check Laminate backend health", &[]),
         tool("project_info", "Inspect an EasyEDA project path", &["path"]),
         tool(
@@ -165,6 +177,33 @@ fn success(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
+fn thermal_input_from_args(args: &Value) -> Result<ThermalInput, String> {
+    let path = string_arg(args, "path")?;
+    let kind = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("schematic");
+    let netlist = match kind {
+        "schematic" => laminate_easyeda::parser::parse_eprj3_netlist(&path)
+            .map_err(|err| err.to_string())?,
+        "pcb" => laminate_easyeda::parser::parse_epcb2_netlist(&path)
+            .map_err(|err| err.to_string())?,
+        other => return Err(format!("unknown netlist kind: {other}")),
+    };
+    let model = PowerModel {
+        default_power_w: args
+            .get("default_power_w")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        overrides: HashMap::new(),
+    };
+    let ambient_c = args
+        .get("ambient_c")
+        .and_then(Value::as_f64)
+        .unwrap_or(25.0);
+    Ok(project_thermal_input(&netlist, &model, ambient_c))
+}
+
 fn tool_data(name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "capabilities" => serde_json::to_value(Capabilities {
@@ -174,6 +213,8 @@ fn tool_data(name: &str, args: &Value) -> Result<Value, String> {
                 "netlist_diff".into(),
                 "netlist_validate".into(),
                 "thermal_input".into(),
+                "thermal_profile".into(),
+                "cad_export".into(),
                 "mcp_stdio".into(),
                 "mcp_http".into(),
             ],
@@ -211,32 +252,26 @@ fn tool_data(name: &str, args: &Value) -> Result<Value, String> {
                 "warnings": netlist.warnings,
             }))
         }
-        "thermal_input" => {
-            let path = string_arg(args, "path")?;
-            let kind = args
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("schematic");
-            let netlist = match kind {
-                "schematic" => laminate_easyeda::parser::parse_eprj3_netlist(&path)
-                    .map_err(|err| err.to_string())?,
-                "pcb" => laminate_easyeda::parser::parse_epcb2_netlist(&path)
-                    .map_err(|err| err.to_string())?,
-                other => return Err(format!("unknown netlist kind: {other}")),
-            };
-            let model = PowerModel {
-                default_power_w: args
-                    .get("default_power_w")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0),
-                overrides: HashMap::new(),
-            };
-            let ambient_c = args
-                .get("ambient_c")
-                .and_then(Value::as_f64)
-                .unwrap_or(25.0);
-            serde_json::to_value(project_thermal_input(&netlist, &model, ambient_c))
-                .map_err(|err| err.to_string())
+        "thermal_input" => serde_json::to_value(thermal_input_from_args(args)?)
+            .map_err(|err| err.to_string()),
+        "thermal_profile" => {
+            let input = thermal_input_from_args(args)?;
+            let profile = SimpleThermalSolver::default()
+                .solve(&input)
+                .map_err(|err| err.to_string())?;
+            serde_json::to_value(profile).map_err(|err| err.to_string())
+        }
+        "cad_export" => {
+            let input = thermal_input_from_args(args)?;
+            let artifact = SimpleCadExporter::default()
+                .export(&input)
+                .map_err(|err| err.to_string())?;
+            Ok(json!({
+                "format": artifact.format,
+                "name": artifact.name,
+                "bytes": artifact.bytes.len(),
+                "content": String::from_utf8_lossy(&artifact.bytes),
+            }))
         }
         _ => {
             let command = command_for(name, args)?;
@@ -605,6 +640,8 @@ mod tests {
                 "doctor",
                 "netlist_validate",
                 "thermal_input",
+                "thermal_profile",
+                "cad_export",
                 "health",
                 "project_info",
                 "netlist_export",
@@ -657,7 +694,7 @@ mod tests {
             }
         }))
         .unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 11);
     }
 
     #[test]
@@ -669,7 +706,7 @@ mod tests {
             "_meta": { "protocolVersion": "2026-07-28" }
         }))
         .unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 11);
     }
 
     #[test]
@@ -816,5 +853,37 @@ mod tests {
         assert_eq!(data["nodes"].as_array().unwrap().len(), 3);
         assert_eq!(data["nodes"][0]["power_w"], 0.5);
         assert_ne!(data["input_hash"], 0);
+    }
+
+    #[test]
+    fn analysis_tools_solve_and_export() {
+        let arguments = json!({
+            "path": fixture("wired/wired.eprj3"),
+            "default_power_w": 0.5,
+            "ambient_c": 30.0
+        });
+        let profile = handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": { "name": "thermal_profile", "arguments": arguments.clone() }
+        }))
+        .unwrap();
+        let profile_text = profile["result"]["content"][0]["text"].as_str().unwrap();
+        let profile_data: Value = serde_json::from_str(profile_text).unwrap();
+        assert_eq!(profile_data["samples"].as_array().unwrap().len(), 3);
+        assert!(profile_data["samples"][0]["temperature_c"].as_f64().unwrap() > 30.0);
+
+        let cad = handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": { "name": "cad_export", "arguments": arguments }
+        }))
+        .unwrap();
+        let cad_text = cad["result"]["content"][0]["text"].as_str().unwrap();
+        let cad_data: Value = serde_json::from_str(cad_text).unwrap();
+        assert_eq!(cad_data["format"], "stl");
+        assert!(cad_data["content"].as_str().unwrap().contains("solid laminate"));
     }
 }
