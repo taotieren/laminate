@@ -1,9 +1,11 @@
 use std::{
+    collections::HashMap,
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
 };
 
 use laminate_core::{
+    analysis::{project_thermal_input, PowerModel},
     backend::EdaBackend,
     command::{Command, CommandResult},
     domain::Capabilities,
@@ -126,6 +128,11 @@ fn tools() -> Vec<Value> {
             "Validate netlist invariants for a schematic or PCB project",
             &["path"],
         ),
+        tool(
+            "thermal_input",
+            "Project a netlist into thermal analysis input with placed components",
+            &["path"],
+        ),
         tool("health", "Check Laminate backend health", &[]),
         tool("project_info", "Inspect an EasyEDA project path", &["path"]),
         tool(
@@ -166,6 +173,7 @@ fn tool_data(name: &str, args: &Value) -> Result<Value, String> {
                 "pcb_netlist".into(),
                 "netlist_diff".into(),
                 "netlist_validate".into(),
+                "thermal_input".into(),
                 "mcp_stdio".into(),
                 "mcp_http".into(),
             ],
@@ -202,6 +210,33 @@ fn tool_data(name: &str, args: &Value) -> Result<Value, String> {
                 "nets": netlist.nets.len(),
                 "warnings": netlist.warnings,
             }))
+        }
+        "thermal_input" => {
+            let path = string_arg(args, "path")?;
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("schematic");
+            let netlist = match kind {
+                "schematic" => laminate_easyeda::parser::parse_eprj3_netlist(&path)
+                    .map_err(|err| err.to_string())?,
+                "pcb" => laminate_easyeda::parser::parse_epcb2_netlist(&path)
+                    .map_err(|err| err.to_string())?,
+                other => return Err(format!("unknown netlist kind: {other}")),
+            };
+            let model = PowerModel {
+                default_power_w: args
+                    .get("default_power_w")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                overrides: HashMap::new(),
+            };
+            let ambient_c = args
+                .get("ambient_c")
+                .and_then(Value::as_f64)
+                .unwrap_or(25.0);
+            serde_json::to_value(project_thermal_input(&netlist, &model, ambient_c))
+                .map_err(|err| err.to_string())
         }
         _ => {
             let command = command_for(name, args)?;
@@ -569,6 +604,7 @@ mod tests {
                 "capabilities",
                 "doctor",
                 "netlist_validate",
+                "thermal_input",
                 "health",
                 "project_info",
                 "netlist_export",
@@ -621,7 +657,7 @@ mod tests {
             }
         }))
         .unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 9);
     }
 
     #[test]
@@ -633,7 +669,7 @@ mod tests {
             "_meta": { "protocolVersion": "2026-07-28" }
         }))
         .unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 9);
     }
 
     #[test]
@@ -756,5 +792,29 @@ mod tests {
         assert_eq!(data["valid"], true);
         assert_eq!(data["components"], 3);
         assert_eq!(data["nets"], 2);
+    }
+
+    #[test]
+    fn thermal_input_tool_projects_placed_components() {
+        let response = handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "thermal_input",
+                "arguments": {
+                    "path": fixture("wired/wired.eprj3"),
+                    "default_power_w": 0.5,
+                    "ambient_c": 30.0
+                }
+            }
+        }))
+        .unwrap();
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let data: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(data["ambient_c"], 30.0);
+        assert_eq!(data["nodes"].as_array().unwrap().len(), 3);
+        assert_eq!(data["nodes"][0]["power_w"], 0.5);
+        assert_ne!(data["input_hash"], 0);
     }
 }
