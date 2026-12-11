@@ -19,22 +19,26 @@ enum Commands {
     ProjectInfo { path: String },
     NetlistExport { path: String },
     PcbNetlistExport { path: String },
+    NetlistDiff { schematic: String, pcb: String },
     Mcp,
     Agent,
 }
 
 fn envelope(command: Command) -> CommandEnvelope {
-    let path = match &command {
+    let params = match &command {
         Command::ProjectInfo { path }
         | Command::NetlistExport { path }
-        | Command::PcbNetlistExport { path } => path.clone(),
-        Command::Health => String::new(),
+        | Command::PcbNetlistExport { path } => json!({ "path": path }),
+        Command::Health => json!({}),
+        Command::NetlistDiff { schematic, pcb } => {
+            json!({ "schematic": schematic, "pcb": pcb })
+        }
     };
     CommandEnvelope {
         schema_version: laminate_core::SCHEMA_VERSION.to_string(),
         id: "cli-1".to_string(),
         command,
-        params: json!({ "path": path }),
+        params,
         dry_run: false,
     }
 }
@@ -66,6 +70,9 @@ fn main() {
         Commands::ProjectInfo { path } => dispatch(Command::ProjectInfo { path }),
         Commands::NetlistExport { path } => dispatch(Command::NetlistExport { path }),
         Commands::PcbNetlistExport { path } => dispatch(Command::PcbNetlistExport { path }),
+        Commands::NetlistDiff { schematic, pcb } => {
+            dispatch(Command::NetlistDiff { schematic, pcb })
+        }
         Commands::Mcp => println!("mcp mode is not implemented yet"),
         Commands::Agent => println!("agent mode is not implemented yet"),
     }
