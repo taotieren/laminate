@@ -18,8 +18,35 @@ const SUPPORTED_VERSIONS: &[&str] = &[
 const DEFAULT_LEGACY_VERSION: &str = "2025-11-25";
 const DEFAULT_MODERN_VERSION: &str = "2026-07-28";
 
+const MODERN_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+
 fn is_supported_version(version: &str) -> bool {
     SUPPORTED_VERSIONS.contains(&version)
+}
+
+/// Modern MCP reads the protocol version from `params._meta` using the
+/// namespaced key. The plain top-level `_meta.protocolVersion` form is also
+/// accepted so pre-release clients can interoperate.
+fn request_version(request: &Value) -> Option<&str> {
+    if let Some(version) = request
+        .get("params")
+        .and_then(|params| params.get("_meta"))
+        .and_then(|meta| meta.get(MODERN_VERSION_KEY))
+        .and_then(Value::as_str)
+    {
+        return Some(version);
+    }
+    request
+        .get("params")
+        .and_then(|params| params.get("_meta"))
+        .and_then(|meta| meta.get("protocolVersion"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            request
+                .get("_meta")
+                .and_then(|meta| meta.get("protocolVersion"))
+                .and_then(Value::as_str)
+        })
 }
 
 fn negotiated_version(requested: Option<&str>) -> &'static str {
@@ -144,10 +171,7 @@ fn server_info() -> Value {
 pub fn handle_message(request: &Value) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-    let meta_version = request
-        .get("_meta")
-        .and_then(|meta| meta.get("protocolVersion"))
-        .and_then(Value::as_str);
+    let meta_version = request_version(request);
 
     if method.starts_with("notifications/") {
         return None;
@@ -170,15 +194,27 @@ pub fn handle_message(request: &Value) -> Option<Value> {
     }
 
     match method {
-        "server/discover" => Some(success(
-            id,
-            json!({
-                "protocolVersion": DEFAULT_MODERN_VERSION,
-                "supportedVersions": SUPPORTED_VERSIONS,
-                "capabilities": { "tools": {} },
-                "serverInfo": server_info(),
-            }),
-        )),
+        "server/discover" => {
+            let mut versions = vec![DEFAULT_MODERN_VERSION];
+            versions.extend(
+                SUPPORTED_VERSIONS
+                    .iter()
+                    .copied()
+                    .filter(|version| *version != DEFAULT_MODERN_VERSION),
+            );
+            Some(success(
+                id,
+                json!({
+                    "resultType": "complete",
+                    "supportedVersions": versions,
+                    "capabilities": { "tools": {}, "resources": {} },
+                    "_meta": { "io.modelcontextprotocol/serverInfo": server_info() },
+                    "instructions": "Laminate EDA read-only tools for netlist inspection.",
+                    "ttlMs": 3600000,
+                    "cacheScope": "public"
+                }),
+            ))
+        }
         "initialize" => {
             let requested = request
                 .get("params")
@@ -409,10 +445,24 @@ mod tests {
     }
 
     #[test]
-    fn modern_request_accepts_protocol_version_in_meta() {
+    fn modern_request_accepts_namespaced_protocol_version() {
         let response = handle_message(&json!({
             "jsonrpc": "2.0",
             "id": 5,
+            "method": "tools/list",
+            "params": {
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
+            }
+        }))
+        .unwrap();
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn plain_meta_version_is_still_accepted() {
+        let response = handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
             "method": "tools/list",
             "_meta": { "protocolVersion": "2026-07-28" }
         }))
@@ -426,7 +476,9 @@ mod tests {
             "jsonrpc": "2.0",
             "id": 6,
             "method": "tools/list",
-            "_meta": { "protocolVersion": "1900-01-01" }
+            "params": {
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "1900-01-01" }
+            }
         }))
         .unwrap();
         assert_eq!(response["error"]["code"], -32022);
@@ -443,25 +495,36 @@ mod tests {
             "jsonrpc": "2.0",
             "id": 7,
             "method": "initialize",
-            "_meta": { "protocolVersion": "2026-07-28" },
-            "params": { "protocolVersion": "2026-07-28" }
+            "params": {
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+                "protocolVersion": "2026-07-28"
+            }
         }))
         .unwrap();
         assert_eq!(response["error"]["code"], -32601);
     }
 
     #[test]
-    fn server_discover_lists_all_versions() {
+    fn server_discover_matches_modern_result_shape() {
         let response = handle_message(&json!({
             "jsonrpc": "2.0",
             "id": 8,
-            "method": "server/discover"
+            "method": "server/discover",
+            "params": {
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
+            }
         }))
         .unwrap();
-        assert_eq!(response["result"]["protocolVersion"], DEFAULT_MODERN_VERSION);
+        assert_eq!(response["result"]["resultType"], "complete");
+        assert_eq!(response["result"]["cacheScope"], "public");
+        assert_eq!(response["result"]["ttlMs"], 3600000);
         assert_eq!(
             response["result"]["supportedVersions"].as_array().unwrap().len(),
             5
+        );
+        assert_eq!(
+            response["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "laminate"
         );
     }
 
