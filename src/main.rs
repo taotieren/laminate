@@ -1,4 +1,6 @@
+mod error;
 mod mcp;
+mod workflow;
 
 use clap::{Parser, Subcommand};
 use laminate_core::{
@@ -24,7 +26,23 @@ enum Commands {
     NetlistDiff { schematic: String, pcb: String },
     Mcp,
     McpHttp { port: u16, token: Option<String> },
-    Agent,
+    Agent {
+        #[command(subcommand)]
+        workflow: AgentCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentCommands {
+    /// Inspect a schematic/PCB pair and report netlist + verification results
+    Inspect {
+        schematic: String,
+        pcb: String,
+        #[arg(long, default_value_t = 25.0)]
+        ambient_c: f64,
+        #[arg(long, default_value_t = 0.0)]
+        default_power_w: f64,
+    },
 }
 
 pub fn envelope(command: Command) -> CommandEnvelope {
@@ -83,6 +101,25 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Commands::Agent => println!("agent mode is not implemented yet"),
+        Commands::Agent { workflow } => match workflow {
+            AgentCommands::Inspect {
+                schematic,
+                pcb,
+                ambient_c,
+                default_power_w,
+            } => {
+                let config = workflow::WorkflowConfig {
+                    ambient_c,
+                    default_power_w,
+                };
+                match workflow::inspect(&schematic, &pcb, &config) {
+                    Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        },
     }
 }

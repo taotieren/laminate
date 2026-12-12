@@ -127,6 +127,7 @@ dependencies = [
  "laminate-thermal",
  "laminate-verification",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
